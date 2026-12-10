@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
 import jannchieFillIcons from './app/assets/icons/jannchie-fill.json'
 import jannchieIcons from './app/assets/icons/jannchie.json'
+import { pwaWorkboxConfig } from './build/pwa-config'
+import releaseHygieneModule from './build/release-hygiene-module'
 
 const arthashWasmPath = fileURLToPath(new URL('node_modules/arthash/wasm/pkg/arthash_wasm_bg.wasm', import.meta.url))
 
@@ -20,6 +22,43 @@ function resolveOnnxRuntimeLinuxLibraries(): string[] {
     const directory = join(root, 'bin', 'napi-v6', 'linux', arch)
     return existsSync(directory) ? readdirSync(directory).map(name => join(directory, name)) : []
   })
+}
+
+/**
+ * `libsql` loads its platform prebuilt binary through a computed
+ * `require(`@libsql/${target}`)`, which @vercel/nft cannot trace. Without the
+ * explicit `.node` file the traced `.output/server` crashes on boot with
+ * `Cannot find module '@libsql/linux-<arch>-gnu'`, so `node
+ * .output/server/index.mjs` could not serve the homepage. Ship every variant
+ * installed in the workspace explicitly.
+ */
+function resolveLibsqlNativeBinaries(): string[] {
+  try {
+    // Resolve package entry points rather than `/package.json` subpaths: some
+    // packages (notably @libsql/client) hide that subpath behind `exports`.
+    const rootRequire = createRequire(import.meta.url)
+    const clientEntry = rootRequire.resolve('@libsql/client')
+    const requireFromClient = createRequire(clientEntry)
+    const libsqlEntry = requireFromClient.resolve('libsql')
+    const requireFromLibsql = createRequire(libsqlEntry)
+    const targets = ['linux-arm64-gnu', 'linux-arm64-musl', 'linux-x64-gnu', 'linux-x64-musl']
+    const binaries: string[] = []
+    for (const target of targets) {
+      try {
+        const resolved = requireFromLibsql.resolve(`@libsql/${target}`)
+        if (resolved && existsSync(resolved)) {
+          binaries.push(resolved)
+        }
+      } catch {
+        // The platform variant is not installed in this workspace.
+      }
+    }
+    return binaries
+  } catch {
+    // If the optional native chain is unavailable, let Nitro's normal tracing
+    // attempt the standard resolution instead of breaking config loading.
+    return []
+  }
 }
 
 function resolveDomains(): string[] {
@@ -95,7 +134,9 @@ export default defineNuxtConfig({
     externals: {
       // Keep the WASM binary in the server bundle so upload-time arthash
       // generation works in production images that only ship .output.
-      traceInclude: [arthashWasmPath, ...resolveOnnxRuntimeLinuxLibraries()],
+      // Native binaries loaded through computed require() calls are invisible
+      // to the file tracer and must be listed explicitly.
+      traceInclude: [arthashWasmPath, ...resolveOnnxRuntimeLinuxLibraries(), ...resolveLibsqlNativeBinaries()],
     },
   },
   css: ['~/assets/css/main.css'],
@@ -188,6 +229,10 @@ export default defineNuxtConfig({
     '@nuxtjs/i18n',
     '@vite-pwa/nuxt',
     '@sentry/nuxt/module',
+    // Must stay after @vite-pwa/nuxt: its nitro:build:public-assets handler
+    // regenerates sw.js, then this module removes maps and mapping comments
+    // from the public delivery and verifies the precache manifest.
+    releaseHygieneModule,
   ],
   i18n: {
     strategy: 'no_prefix',
@@ -262,9 +307,7 @@ export default defineNuxtConfig({
   },
   pwa: {
     registerType: 'autoUpdate',
-    workbox: {
-      navigateFallback: null,
-    },
+    workbox: pwaWorkboxConfig,
     manifest: {
       name: siteName,
       short_name: 'Liora',
@@ -287,9 +330,21 @@ export default defineNuxtConfig({
     customCollections: [jannchieIcons, jannchieFillIcons],
   },
   sentry: {
+    // The bundler plugin's own execution telemetry must not emit extra traffic
+    // during the three upload-setting builds.
+    telemetry: false,
     sourceMapsUploadOptions: {
       org: 'jannchie-studio',
       project: 'liora',
+      // A rejected Sentry upload (bad token, mock/endpoint 4xx/5xx) is logged
+      // loudly on the terminal but must not fail `nuxt build`: the maps are
+      // still removed from `.output/public` by the release-hygiene module and
+      // the release itself stays deployable.
+      errorHandler(error: Error) {
+        console.error(
+          `[sentry] Source map upload failed; the build continues and public source maps are still removed: ${error.message}`,
+        )
+      },
     },
   },
   build: {
